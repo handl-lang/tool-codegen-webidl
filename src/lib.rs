@@ -134,6 +134,15 @@ impl WebIdlBackend {
         } else {
             source.or_else(|| fallback.as_ref().map(|s| s as &dyn DocSource))
         };
+        // Warm the source for every key the loops below will query —
+        // `DocSource::prefetch` lets network sources (MDN) fetch the
+        // whole batch concurrently instead of one blocking GET per
+        // slot. Only keys `pick_doc` would actually resolve externally
+        // are collected: slots with an in-source comment or a `docs:`
+        // override never reach the source.
+        if let Some(source) = src {
+            prefetch_docs(source, module, docs);
+        }
         for f in &mut module.functions {
             // `Intf.member` c_decls map to MDN member pages; callback
             // c_decls (`callback Name(...)`) have no page.
@@ -161,6 +170,48 @@ impl WebIdlBackend {
             pick_doc(&mut c.doc, docs, &[&c.name], None, None);
         }
     }
+}
+
+/// Collect the external doc keys the `apply_docs` loops will hand to
+/// `pick_doc`'s `DocSource` — mirroring its gating exactly (external
+/// lookup only runs when the slot is empty and no override key hits)
+/// — dedupe them, and warm `source` in one [`DocSource::prefetch`]
+/// batch. Must run before the mutation loops borrow `module`.
+fn prefetch_docs(source: &dyn DocSource, module: &SdkgenModule, docs: &HashMap<String, String>) {
+    // `pick_doc` reaches the external source iff the slot is still
+    // empty and none of the override keys matched `docs:`.
+    fn needs_external(
+        slot: &Option<String>,
+        override_keys: &[&str],
+        docs: &HashMap<String, String>,
+    ) -> bool {
+        slot.is_none() && !override_keys.iter().any(|k| docs.contains_key(*k))
+    }
+    let mut keys: Vec<String> = Vec::new();
+    for f in &module.functions {
+        // Same gate as the loop below: dotted, space-free c_decls only.
+        if f.c_decl.contains('.')
+            && !f.c_decl.contains(' ')
+            && needs_external(&f.doc, &[&f.c_decl, &f.name, &f.port_name], docs)
+        {
+            keys.push(f.c_decl.clone());
+        }
+    }
+    for r in &module.records {
+        if needs_external(&r.doc, &[&r.name], docs) {
+            keys.push(r.name.clone());
+        }
+        for f in &r.fields {
+            let key = format!("{}.{}", r.name, f.name);
+            if needs_external(&f.doc, &[&key], docs) {
+                keys.push(key);
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    source.prefetch(&refs);
 }
 
 impl Source<SdkgenModule> for WebIdlBackend {

@@ -414,3 +414,124 @@ fn enum_constants_are_deterministic() {
         ]
     );
 }
+
+/// `apply_docs` must warm the `DocSource` with one `prefetch` batch
+/// covering exactly the keys `pick_doc` would query — deduped, and
+/// skipping slots that already have an in-source doc or a `docs:`
+/// override. A source that only implements `lookup` still works (the
+/// trait default prefetches sequentially).
+#[test]
+fn apply_docs_prefetches_external_keys_in_one_batch() {
+    use handl_plugin_codegen::{DocSource, Field, Function, Record, SdkgenModule};
+    use handl_plugin_codegen_backend_webidl::WebIdlConfig;
+    use std::cell::RefCell;
+
+    struct Mock {
+        prefetched: RefCell<Vec<String>>,
+        looked_up: RefCell<Vec<String>>,
+    }
+
+    impl DocSource for Mock {
+        fn lookup(&self, key: &str) -> Option<String> {
+            self.looked_up.borrow_mut().push(key.to_string());
+            Some(format!("mdn:{key}"))
+        }
+        fn prefetch(&self, keys: &[&str]) {
+            self.prefetched
+                .borrow_mut()
+                .extend(keys.iter().map(|k| k.to_string()));
+        }
+    }
+
+    let field = |name: &str, doc: Option<&str>| Field {
+        name: name.to_string(),
+        port: "js_string".to_string(),
+        descriptor: "js_string".to_string(),
+        offset: 0,
+        size: 0,
+        ptr_depth: 0,
+        is_const: false,
+        doc: doc.map(str::to_string),
+    };
+    let mut module = SdkgenModule::default();
+    // Needs external docs: record, member field, and a dotted c_decl op.
+    module.records.push(Record {
+        name: "Iface".to_string(),
+        fields: vec![field("member", None)],
+        size: 0,
+        align: 0,
+        doc: None,
+    });
+    // In-source doc — `pick_doc` returns before the external lookup.
+    module.records.push(Record {
+        name: "Documented".to_string(),
+        fields: vec![field("member", None)],
+        size: 0,
+        align: 0,
+        doc: Some("in-source".to_string()),
+    });
+    // `docs:` override wins — no external lookup for this record.
+    module.records.push(Record {
+        name: "Overridden".to_string(),
+        fields: vec![field("member", Some("field doc"))],
+        size: 0,
+        align: 0,
+        doc: None,
+    });
+    let function = |c_decl: &str, doc: Option<&str>| Function {
+        name: "op".to_string(),
+        port_name: "Op".to_string(),
+        port_args: vec![],
+        arg_descriptors: vec![],
+        return_port: "()".to_string(),
+        ret_descriptor: "void".to_string(),
+        out_struct: None,
+        variadic: false,
+        errno_guard: true,
+        c_decl: c_decl.to_string(),
+        doc: doc.map(str::to_string),
+    };
+    module.functions.push(function("Iface.op", None));
+    // No dot → no MDN member page; never an external key.
+    module.functions.push(function("callback Op2(...)", None));
+
+    let mut config = WebIdlConfig::default();
+    config
+        .docs
+        .insert("Overridden".to_string(), "hand-written".to_string());
+
+    let mock = Mock {
+        prefetched: RefCell::new(Vec::new()),
+        looked_up: RefCell::new(Vec::new()),
+    };
+    WebIdlBackend::apply_docs(&mut module, &config, Some(&mock));
+
+    // `Documented`'s record doc is in-source, but its member field is
+    // still an external key — the gate is per-slot.
+    let expected = vec![
+        "Documented.member".to_string(),
+        "Iface".to_string(),
+        "Iface.member".to_string(),
+        "Iface.op".to_string(),
+    ];
+    assert_eq!(
+        mock.prefetched.borrow().as_slice(),
+        expected.as_slice(),
+        "one prefetch batch with exactly the external keys"
+    );
+    // The sequential lookups that follow hit the same key set —
+    // nothing the prefetch missed, nothing extra.
+    let mut lookups = mock.looked_up.borrow().clone();
+    lookups.sort();
+    assert_eq!(lookups, expected);
+    // Docs actually landed through the source.
+    let iface = module.records.iter().find(|r| r.name == "Iface").unwrap();
+    assert_eq!(iface.doc.as_deref(), Some("mdn:Iface"));
+    assert_eq!(iface.fields[0].doc.as_deref(), Some("mdn:Iface.member"));
+    let over = module
+        .records
+        .iter()
+        .find(|r| r.name == "Overridden")
+        .unwrap();
+    assert_eq!(over.doc.as_deref(), Some("hand-written"));
+}
